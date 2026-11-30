@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.4] - 2026-11-29
+
+No source or API changes. The crate's `Cargo.toml` dependency requirements are unchanged; this release refreshes the committed `Cargo.lock`.
+
+### Security
+
+- `url`: `2.5.8` → `2.5.9` in `Cargo.lock` (with `form_urlencoded` `1.2.2` → `1.2.3`), clearing RUSTSEC-2026-0592 (stack overflow in `Url::origin()` on nested `blob:` URLs). `url` is reached only through the `redis` dev-dependency used by the benchmarks, so the published library was not affected.
+
+### Dependencies
+
+Updated locked dependency versions from Dependabot PR #27 (`Cargo.lock` only):
+
+- `bytes`: `1.12.1` → `1.12.2`
+- `pin-project-lite`: `0.2.17` → `0.2.18`
+- `scc`: `3.9.0` → `3.9.1`
+
 ## [0.11.3] - 2026-11-20
 
 ### Added
