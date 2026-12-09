@@ -40,7 +40,10 @@ tokio = { version = "1.53.3", features = ["time"] }
 
 # Concurrency primitives & hashing
 flurry = "0.5.2"
-ahash = { version = "0.8.12", default-features = false, features = ["std", "compile-time-rng"] }
+# No `compile-time-rng`: the only `ahash` state this crate builds is seeded at
+# run time (see `seeded_ahash` in src/algorithm/internal.rs). `flurry` 0.5
+# still enables that feature for its own default hasher.
+ahash = { version = "0.8.12", default-features = false, features = ["std"] }
 
 # Optional: Axum / HTTP middleware
 axum = { version = "0.8.9", optional = true }
@@ -156,6 +159,10 @@ harness = false
 
 [[bench]]
 name = "component_breakdown"
+harness = false
+
+[[bench]]
+name = "key_cap_and_bucket"
 harness = false
 
 [profile.release]

@@ -8,6 +8,11 @@
 //! - **256-shard state management**: Seeded `ahash` shard routing over lock-free concurrent hashmaps (`flurry`)
 //! - **Generic & zero-alloc keys**: Rate limit by `String`/`&str`, `IpAddr`, `u64`, tuples, or custom key types
 //! - **Pluggable algorithms**: Token bucket, leaky bucket, probabilistic sampling
+//! - **Bounded memory**: Idle-TTL eviction and an optional hard cap on tracked keys ([`RateLimiterBuilder::max_keys`])
+//! - **Refunds**: [`RateLimiter::refund`] returns tokens when a permitted request was not served
+//! - **Single-bucket primitive**: [`Bucket`] exposes the per-key arithmetic without the map, for
+//!   server-wide limits and spill composition
+//! - **Pluggable time**: Tokio's clock by default, or any [`Clock`] such as [`StdClock`] or [`ManualClock`]
 //! - **Axum / Tonic middleware**: Drop-in HTTP and gRPC rate limiting with zero-allocation hot paths
 //!
 //! Absolute throughput is hardware-specific; compare against `governor` with
@@ -48,6 +53,8 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 pub mod algorithm;
+pub mod bucket;
+pub mod clock;
 mod error;
 mod ip_prefix;
 mod limiter;
@@ -66,5 +73,8 @@ pub use limiter::{
     IntoRateLimiter, RateLimitDecision, RateLimiter, RateLimiterBuilder, RateLimiterConfig,
 };
 
+pub use bucket::Bucket;
+pub use clock::{Clock, ManualClock, StdClock, TokioClock};
+
 /// Re-export of the rate limiter algorithm and key traits.
-pub use algorithm::{Algorithm, RateLimitKey, ToKey};
+pub use algorithm::{Algorithm, KeyAdmission, KeyLimitPolicy, RateLimitKey, ToKey};
