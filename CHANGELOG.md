@@ -17,7 +17,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- The `compile-time-rng` feature of `ahash` is no longer requested by this crate: the one `ahash` state the crate builds itself, the shard router, has been seeded from `std`'s `RandomState` at run time since 0.11.0 and never used it. `flurry` 0.5.2 enables the feature for its own default hasher, so the dependency tree and the compiled code are unchanged.
 - `Algorithm` (sealed) gained the required method `refund` and the provided methods `check_with_admission` and `refund_overflow`.
 - The `Debug` output of `TokenBucket` and `LeakyBucket` includes `max_keys`.
 
