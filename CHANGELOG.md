@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Key cap.** `RateLimiterBuilder::max_keys(n)` (and `TokenBucket::with_max_keys` / `LeakyBucket::with_max_keys`) puts a hard limit on the number of keys a limiter tracks. The limit holds under concurrent inserts: the map never contains more than `n` keys. Keys that already have a bucket are unaffected. A new key that does not fit is handled by the new `KeyLimitPolicy`: `Refuse` (default; the check is denied with `retry_after: None` and nothing is consumed) or `SharedOverflow` (all keys without a bucket of their own share one overflow bucket). Room is freed by `reset`, `clear`, `cleanup` and idle-TTL eviction; with an idle TTL, a new key that meets a full map also triggers a bounded sweep (16 of 256 shards, at most once per `idle_ttl / 256`). Off by default; a limiter without a cap takes the same path as before.
+- `RateLimiter::check_with_admission` (and `Algorithm::check_with_admission`) returns the decision together with a `KeyAdmission` (`Tracked`, `Overflow` or `Refused`) saying which bucket answered. `RateLimiterBuilder::key_limit_policy`, `TokenBucket::max_keys` / `key_limit_policy` and the `LeakyBucket` equivalents expose the configuration.
+- **Refunds.** `RateLimiter::refund(key, tokens)` (and `Algorithm::refund`) puts tokens back after a permitted check whose request was not served. For `TokenBucket` and `LeakyBucket` it is the exact inverse of the check (the Theoretical Arrival Time moves back by `tokens * emission_interval`), it never raises a bucket above its capacity, and it does nothing for a key that is no longer tracked. It returns the number of tokens accepted. `RateLimiter::refund_overflow` does the same for the shared overflow bucket.
+- **`Bucket`.** A single lock-free GCRA bucket without the key map or the clock; the caller passes the time. `check`, `check_with_cost`, `peek`, `available`, `time_until_available`, `refund`, `reset`, and for spill composition `drain_overflow` (claims, exactly once, the refill a full bucket could not hold) and `spill_into` (moves it into another bucket).
+- **Clocks.** The `Clock` trait with `TokioClock` (the default, same behaviour as before), `StdClock` and `ManualClock`. `TokenBucket`, `LeakyBucket` and `ProbabilisticTokenBucket` take the clock as a second type parameter that defaults to `TokioClock`, and gain `with_clock` and `clock`; `RateLimiterBuilder::build_with_key_and_clock` builds a limiter on a given clock. Existing constructors and type names are unchanged.
+
+### Changed
+
+- The `compile-time-rng` feature of `ahash` is no longer requested by this crate: the one `ahash` state the crate builds itself, the shard router, has been seeded from `std`'s `RandomState` at run time since 0.11.0 and never used it. `flurry` 0.5.2 enables the feature for its own default hasher, so the dependency tree and the compiled code are unchanged.
+- `Algorithm` (sealed) gained the required method `refund` and the provided methods `check_with_admission` and `refund_overflow`.
+- The `Debug` output of `TokenBucket` and `LeakyBucket` includes `max_keys`.
+
 ## [0.11.4] - 2026-11-29
 
 No source or API changes. The crate's `Cargo.toml` dependency requirements are unchanged; this release refreshes the committed `Cargo.lock`.

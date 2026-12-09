@@ -44,6 +44,10 @@ That's where `tokio-rate-limit` shines:
 - **Blazing Fast**: 17.5M+ operations/second with lock-free token accounting and lock-free concurrent hashmap (v0.8.0)
 - **Per-Key Rate Limiting**: Independent limits per client/IP/user/API key
 - **Memory Safe**: Optional TTL-based eviction for high-cardinality keys
+- **Hard Key Cap**: Optional limit on the number of tracked keys; new keys beyond it are refused or share one overflow bucket
+- **Refunds**: Put tokens back when a permitted request was not served after all
+- **Single Bucket Primitive**: `Bucket` exposes the per-key arithmetic without the map or the clock, for server-wide limits and spill composition
+- **Pluggable Clock**: Tokio's clock by default; `StdClock` or a `ManualClock` for tests without Tokio's `test-util`
 - **Overflow Protected**: Saturating arithmetic with explicit bounds prevents panics
 - **Standards Compliant**: IETF RateLimit headers (`RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`) *(NEW in v0.2.0)*
 - **Cost-Based Limiting**: Different token costs for different operations *(NEW in v0.2.0)*
@@ -311,6 +315,33 @@ if !decision.permitted {
 // Non-blocking (original behavior)
 let decision = limiter.try_acquire("user-123");
 ```
+
+### Refunds
+
+When a request was permitted but then not served (for example because a second, shared limit turned it away), give the tokens back:
+
+```rust
+use tokio_rate_limit::RateLimiter;
+
+let limiter = RateLimiter::builder()
+    .requests_per_second(100)
+    .burst(200)
+    .build()
+    .unwrap();
+
+if limiter.check_with_cost("user-123", 4).permitted {
+    let served = false; // e.g. the server-wide limit said no
+    if !served {
+        let accepted = limiter.refund("user-123", 4);
+        assert_eq!(accepted, 4);
+    }
+}
+```
+
+- For `TokenBucket` and `LeakyBucket` the refund is the exact inverse of the check: it moves the key's Theoretical Arrival Time back by `tokens * emission_interval`, so afterwards the key behaves as if the check had never happened.
+- A bucket is never raised above its burst. `refund` returns how many tokens were accepted; refunding more than is missing gives the rest back to the caller, not to the bucket.
+- A key that is no longer tracked (evicted by `idle_ttl`, `reset`, or cleared) is a full bucket: the refund does nothing, returns `0`, and does not create an entry.
+- `ProbabilisticTokenBucket` adds the tokens up to capacity; with `sample_rate > 1` that is as approximate as its checks.
 
 ### Axum Middleware
 
@@ -603,6 +634,120 @@ let limiter = RateLimiter::from_algorithm(algorithm);
 - **Medium cardinality** (thousands of keys): TTL = 1-24 hours
 - **High cardinality** (millions of keys): TTL = 15-60 minutes
 
+### Hard Key Cap
+
+`idle_ttl` removes keys that have gone quiet, but it does not bound how many keys can exist at once. `max_keys` does:
+
+```rust
+use std::time::Duration;
+use tokio_rate_limit::{KeyAdmission, KeyLimitPolicy, RateLimiter};
+
+let limiter = RateLimiter::builder()
+    .requests_per_second(100)
+    .burst(200)
+    .idle_ttl(Duration::from_secs(300))
+    .max_keys(100_000)
+    // Default: KeyLimitPolicy::Refuse
+    .key_limit_policy(KeyLimitPolicy::SharedOverflow)
+    .build()
+    .unwrap();
+
+let (decision, admission) = limiter.check_with_admission("client", 1);
+match admission {
+    KeyAdmission::Tracked => { /* the key's own bucket answered */ }
+    KeyAdmission::Overflow => { /* cap reached: the shared overflow bucket answered */ }
+    KeyAdmission::Refused => { /* cap reached with the Refuse policy: denied, nothing consumed */ }
+    _ => {}
+}
+```
+
+**Behaviour at the cap:**
+- The cap is hard: the limiter never holds more than `max_keys` keys, also under concurrent inserts. While inserts race right at the cap, a new key can be turned away although a slot is about to free up; the cap is never exceeded.
+- Keys that already have a bucket are not affected.
+- `KeyLimitPolicy::Refuse` (default): a new key is denied without consuming anything. `check` returns `permitted: false` with `retry_after: None`, so `acquire` returns at once instead of waiting; `check_with_admission` additionally reports `KeyAdmission::Refused`.
+- `KeyLimitPolicy::SharedOverflow`: all keys without a bucket of their own share one overflow bucket with the same burst and rate as a per-key bucket. Return its tokens with `refund_overflow`.
+- Room is freed by `reset`, `clear`, `cleanup` and idle-TTL eviction. With `idle_ttl` set, a new key that meets a full map also triggers a bounded sweep (16 of the 256 shards, at most once per `idle_ttl / 256`) and is admitted if that freed a slot. Without `idle_ttl` nothing expires, so set both.
+- A limiter without `max_keys` behaves exactly as before.
+
+## Single Bucket and Spill Composition
+
+`Bucket` is the arithmetic the keyed limiters run per key, on its own: one lock-free GCRA bucket with no key map and no clock. The caller passes the current time (a `Duration` since any fixed origin), which makes it deterministic. Use it for a limit that has no key, such as a server-wide limit next to a per-client limiter:
+
+```rust
+use tokio_rate_limit::clock::{Clock, StdClock};
+use tokio_rate_limit::{Bucket, RateLimiter};
+
+let clock = StdClock::new();
+let per_client = RateLimiter::builder()
+    .requests_per_second(10)
+    .burst(20)
+    .build()
+    .unwrap();
+let server_wide = Bucket::new(5_000, 2_000);
+
+if per_client.check("client").permitted {
+    if !server_wide.check(clock.now()).permitted {
+        // Not served after all: the client gets its token back.
+        per_client.refund("client", 1);
+    }
+}
+```
+
+It offers `check` / `check_with_cost`, `peek`, `available`, `time_until_available`, `refund`, `drain_overflow`, `spill_into` and `reset`.
+
+A full bucket cannot hold more refill. `drain_overflow` hands that lost refill out as whole tokens, exactly once, and `refund` puts tokens into a bucket up to its capacity, so buckets can be chained: a guaranteed bucket per client, and a shared pool that collects what quiet clients do not use.
+
+```rust
+use std::time::Duration;
+use tokio_rate_limit::Bucket;
+
+let secs = Duration::from_secs;
+
+// Guaranteed: 2 tokens of burst, 1 token per second.
+let guaranteed = Bucket::new(2, 1);
+// Shared pool: holds up to 5 tokens and has no refill of its own.
+let pool = Bucket::new(5, 0);
+// The pool starts empty, and overflow is counted from now on.
+assert!(pool.check_with_cost(secs(0), 5).permitted);
+guaranteed.reset(secs(0));
+
+// Quiet for 3 seconds: the 3 tokens the full bucket could not hold spill into the pool.
+assert_eq!(guaranteed.spill_into(&pool, secs(3)), 3);
+
+// A burst of 4: 2 from the guaranteed bucket, 2 from the pool.
+let take = |now| guaranteed.check(now).permitted || pool.check(now).permitted;
+assert!((0..4).all(|_| take(secs(3))));
+assert_eq!(pool.available(secs(3)), 1);
+```
+
+## Time Sources
+
+Every algorithm reads time through the `Clock` trait. The default, `TokioClock`, is `tokio::time::Instant`, as before; existing constructors are unchanged. Pass another clock to use `std::time::Instant`, or a manual clock for deterministic tests that do not need Tokio's `test-util` feature or a runtime:
+
+```rust
+use std::time::Duration;
+use tokio_rate_limit::clock::ManualClock;
+use tokio_rate_limit::RateLimiter;
+
+let clock = ManualClock::new();
+let limiter = RateLimiter::builder()
+    .per_minute(60)
+    .burst(1)
+    .build_with_key_and_clock::<String, _>(clock.clone())
+    .unwrap();
+
+assert!(limiter.check("client").permitted);
+assert!(!limiter.check("client").permitted);
+clock.advance(Duration::from_secs(1));
+assert!(limiter.check("client").permitted);
+```
+
+- `TokenBucket`, `LeakyBucket` and `ProbabilisticTokenBucket` each have `.with_clock(clock)`; the builder has `.build_with_key_and_clock::<K, _>(clock)`.
+- `StdClock` reads `std::time::Instant` and ignores Tokio's paused test clock.
+- Implement `Clock` (one method, `fn now(&self) -> Duration`) for anything else.
+- A clock that goes backwards never grants extra tokens: a bucket reports fewer tokens until the clock catches up, never more than its burst.
+- `acquire` and its variants still sleep on Tokio's timer; the clock only decides when tokens refill and when idle keys expire.
+
 ## Observability *(NEW in v0.2.0)*
 
 Enable distributed tracing and metrics for production debugging:
@@ -715,7 +860,7 @@ Deterministic `TokenBucket` and `LeakyBucket` represent each key's entire quota 
 - `tonic-support` - Enables Tonic gRPC middleware (`GrpcRateLimitLayer`, `MethodKeyExtractor`, `MetadataKeyExtractor`, `IpKeyExtractor`, `ForwardedIpKeyExtractor`) *(requires Rust 1.88+)*
 - `observability` - Enables `tracing` instrumentation on limiter checks
 - `metrics-support` - Enables `metrics` counters and histograms on `RateLimiter` and middleware (independent of `observability`)
-- `serde` - Derives `Serialize` and `Deserialize` on `RateLimiterConfig` and `RateLimitDecision`
+- `serde` - Derives `Serialize` and `Deserialize` on `RateLimiterConfig`, `RateLimitDecision`, `KeyLimitPolicy` and `KeyAdmission`
 
 ## API Documentation
 
@@ -756,7 +901,7 @@ This crate requires Rust 1.85.0 or later (`tonic-support` needs 1.88).
 1. **Clone `RateLimiter` freely**: `RateLimiter` wraps an internal `Arc` (`Clone` is a cheap pointer bump)
 2. **Use typed keys on hot paths**: `.build_with_key::<IpAddr>()` or `.build_with_key::<u64>()` skips string allocation entirely
 3. **Prefer borrowed key extractors**: `HeaderKeyExtractor`, `IpKeyExtractor`, `MethodKeyExtractor`, and `CustomKeyExtractor::borrowed` perform zero heap allocations on existing keys
-4. **TTL for high-cardinality keys**: Use `.idle_ttl(Duration::from_secs(3600))` when you have millions of ephemeral keys
+4. **TTL for high-cardinality keys**: Use `.idle_ttl(Duration::from_secs(3600))` when you have millions of ephemeral keys, and `.max_keys(n)` when the number of keys must be bounded whatever arrives
 5. **Observability**: Enable `observability` and/or `metrics-support` independently as needed in production
 
 ## Testing
