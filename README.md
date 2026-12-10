@@ -202,20 +202,20 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-tokio-rate-limit = "0.11"
+tokio-rate-limit = "0.12"
 
 # For Axum middleware support
-tokio-rate-limit = { version = "0.11", features = ["middleware"] }
+tokio-rate-limit = { version = "0.12", features = ["middleware"] }
 
 # For Tonic gRPC middleware support
-tokio-rate-limit = { version = "0.11", features = ["tonic-support"] }
+tokio-rate-limit = { version = "0.12", features = ["tonic-support"] }
 
 # For observability (independent feature flags)
-tokio-rate-limit = { version = "0.11", features = ["middleware", "observability"] }
-tokio-rate-limit = { version = "0.11", features = ["middleware", "metrics-support"] }
+tokio-rate-limit = { version = "0.12", features = ["middleware", "observability"] }
+tokio-rate-limit = { version = "0.12", features = ["middleware", "metrics-support"] }
 
 # For Serde config & decision serialization
-tokio-rate-limit = { version = "0.11", features = ["serde"] }
+tokio-rate-limit = { version = "0.12", features = ["serde"] }
 ```
 
 ### Basic Usage
@@ -523,7 +523,7 @@ GrpcRateLimitLayer::with_extractor(
 
 **Enable with feature flag:**
 ```toml
-tokio-rate-limit = { version = "0.11", features = ["tonic-support"] }
+tokio-rate-limit = { version = "0.12", features = ["tonic-support"] }
 ```
 
 ## Algorithms *(NEW in v0.3.0)*
@@ -754,10 +754,10 @@ Enable distributed tracing and metrics for production debugging:
 
 ```toml
 # Cargo.toml
-tokio-rate-limit = { version = "0.11", features = ["middleware", "observability"] }
+tokio-rate-limit = { version = "0.12", features = ["middleware", "observability"] }
 
 # For metrics collection (independent of tracing)
-tokio-rate-limit = { version = "0.11", features = ["middleware", "metrics-support"] }
+tokio-rate-limit = { version = "0.12", features = ["middleware", "metrics-support"] }
 ```
 
 ### Distributed Tracing
