@@ -656,7 +656,9 @@ impl<K: RateLimitKey, C: Clock> Algorithm for ProbabilisticTokenBucket<K, C> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    // Time is paused: with a real clock the bucket refills while the test runs,
+    // and a stalled CI runner then sees a permit where a denial is asserted.
+    #[tokio::test(start_paused = true)]
     async fn test_basic_functionality() {
         let bucket = ProbabilisticTokenBucket::new(10, 100, 1);
 
@@ -669,7 +671,7 @@ mod tests {
         assert!(!decision.permitted);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_multiple_keys() {
         let bucket = ProbabilisticTokenBucket::new(2, 10, 1);
 
@@ -709,7 +711,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_cost_based() {
         let bucket = ProbabilisticTokenBucket::new(100, 100, 1);
 
