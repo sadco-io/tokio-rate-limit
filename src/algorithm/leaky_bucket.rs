@@ -1,26 +1,19 @@
 //! Leaky bucket rate limiting algorithm implementation.
 
-use crate::algorithm::internal::{
-    duration_to_nanos_sat, zero_cost_decision, AtomicTatState, ShardedMap, TatParams,
-    MAX_TAT_BURST, MAX_TAT_RATE_PER_SEC,
-};
-use crate::algorithm::{Algorithm, RateLimitKey, ToKey};
+use crate::algorithm::internal::{TatCore, TatParams, MAX_TAT_BURST, MAX_TAT_RATE_PER_SEC};
+use crate::algorithm::{Algorithm, KeyAdmission, KeyLimitPolicy, RateLimitKey, ToKey};
+use crate::clock::{Clock, TokioClock};
 use crate::limiter::RateLimitDecision;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::Hash;
-use std::marker::PhantomData;
 use std::time::Duration;
-use tokio::time::Instant;
 
 /// Maximum capacity (`u64::MAX / 2`).
 const MAX_CAPACITY: u64 = MAX_TAT_BURST;
 
 /// Maximum leak rate per second (`1_000_000_000`).
 const MAX_LEAK_RATE: u64 = MAX_TAT_RATE_PER_SEC;
-
-/// Mask for amortized round-robin shard cleanup (`1` in `16` checks sweeps `16` shards).
-const CLEANUP_SAMPLE_MASK: u64 = 15;
 
 /// Leaky bucket (as a meter) rate limiting algorithm.
 ///
@@ -50,13 +43,13 @@ const CLEANUP_SAMPLE_MASK: u64 = 15;
 /// let decision = limiter.check("client-123");
 /// assert!(decision.permitted);
 /// ```
-pub struct LeakyBucket<K: RateLimitKey = String> {
-    params: TatParams,
+///
+/// Time is read through a [`Clock`] (`C`, [`TokioClock`] by default; see
+/// [`LeakyBucket::with_clock`]), and the number of tracked keys can be capped
+/// with [`LeakyBucket::with_max_keys`].
+pub struct LeakyBucket<K: RateLimitKey = String, C: Clock = TokioClock> {
+    core: TatCore<K, C>,
     leak_rate_per_second: u64,
-    reference_instant: Instant,
-    idle_ttl: Option<Duration>,
-    shards: ShardedMap<K, AtomicTatState>,
-    _key: PhantomData<fn() -> K>,
 }
 
 impl LeakyBucket<String> {
@@ -107,19 +100,15 @@ impl<K: RateLimitKey> LeakyBucket<K> {
         let safe_rate = leak_rate_per_second.min(MAX_LEAK_RATE);
         let (params, _, _) = TatParams::from_rate_per_sec(safe_capacity, safe_rate);
         Self {
-            params,
+            core: TatCore::new(params, TokioClock::new()),
             leak_rate_per_second: safe_rate,
-            reference_instant: Instant::now(),
-            idle_ttl: None,
-            shards: ShardedMap::new(),
-            _key: PhantomData,
         }
     }
 
     /// Creates a generic-keyed leaky bucket with TTL-based idle eviction.
     pub fn with_ttl_and_key(capacity: u64, leak_rate_per_second: u64, idle_ttl: Duration) -> Self {
         let mut bucket = Self::new_with_key(capacity, leak_rate_per_second);
-        bucket.idle_ttl = Some(idle_ttl);
+        bucket.core.idle_ttl = Some(idle_ttl);
         bucket
     }
 
@@ -130,12 +119,8 @@ impl<K: RateLimitKey> LeakyBucket<K> {
             .checked_div(params.emission_interval_nanos)
             .unwrap_or(0);
         Self {
-            params,
+            core: TatCore::new(params, TokioClock::new()),
             leak_rate_per_second: rate_approx,
-            reference_instant: Instant::now(),
-            idle_ttl: None,
-            shards: ShardedMap::new(),
-            _key: PhantomData,
         }
     }
 
@@ -146,84 +131,121 @@ impl<K: RateLimitKey> LeakyBucket<K> {
         idle_ttl: Duration,
     ) -> Self {
         let mut bucket = Self::with_period_and_key(capacity, leak_interval);
-        bucket.idle_ttl = Some(idle_ttl);
+        bucket.core.idle_ttl = Some(idle_ttl);
         bucket
+    }
+}
+
+impl<K: RateLimitKey, C: Clock> LeakyBucket<K, C> {
+    /// Replaces the time source, returning a bucket that reads `clock`.
+    ///
+    /// Call this while constructing the bucket: state tracked so far is timed
+    /// against the previous clock and is discarded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tokio_rate_limit::algorithm::{Algorithm, LeakyBucket};
+    /// use tokio_rate_limit::clock::ManualClock;
+    ///
+    /// let clock = ManualClock::new();
+    /// let bucket = LeakyBucket::new(1, 10).with_clock(clock.clone());
+    ///
+    /// assert!(bucket.check("client").permitted);
+    /// assert!(!bucket.check("client").permitted);
+    /// clock.advance(Duration::from_millis(100));
+    /// assert!(bucket.check("client").permitted);
+    /// ```
+    pub fn with_clock<C2: Clock>(self, clock: C2) -> LeakyBucket<K, C2> {
+        LeakyBucket {
+            core: self.core.with_clock(clock),
+            leak_rate_per_second: self.leak_rate_per_second,
+        }
+    }
+
+    /// Caps the number of keys this bucket tracks at `max_keys`.
+    ///
+    /// Behaves exactly like
+    /// [`TokenBucket::with_max_keys`](super::TokenBucket::with_max_keys): the cap
+    /// is hard, tracked keys are unaffected, and a new key that does not fit is
+    /// refused or served from one shared overflow bucket according to `policy`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tokio_rate_limit::algorithm::{Algorithm, LeakyBucket};
+    /// use tokio_rate_limit::{KeyAdmission, KeyLimitPolicy};
+    ///
+    /// let bucket = LeakyBucket::new(5, 10).with_max_keys(1, KeyLimitPolicy::SharedOverflow);
+    ///
+    /// assert!(bucket.check("a").permitted);
+    /// let (decision, admission) = bucket.check_with_admission("b", 1);
+    /// assert!(decision.permitted);
+    /// assert_eq!(admission, KeyAdmission::Overflow);
+    /// assert_eq!(bucket.len(), 1);
+    /// ```
+    pub fn with_max_keys(mut self, max_keys: usize, policy: KeyLimitPolicy) -> Self {
+        self.core = self.core.with_max_keys(max_keys, policy);
+        self
     }
 
     /// Returns the configured bucket capacity.
     #[inline]
     pub fn capacity(&self) -> u64 {
-        self.params.capacity
+        self.core.params.capacity
     }
 
     /// Returns the configured per-unit leak interval, or `None` if rate is 0.
     #[inline]
     pub fn leak_interval(&self) -> Option<Duration> {
-        if self.params.emission_interval_nanos == 0 {
+        if self.core.params.emission_interval_nanos == 0 {
             None
         } else {
-            Some(Duration::from_nanos(self.params.emission_interval_nanos))
+            Some(Duration::from_nanos(
+                self.core.params.emission_interval_nanos,
+            ))
         }
     }
 
+    /// Returns the key cap set with [`with_max_keys`](Self::with_max_keys), if any.
     #[inline]
-    fn now_nanos(&self) -> u64 {
-        duration_to_nanos_sat(self.reference_instant.elapsed())
+    pub fn max_keys(&self) -> Option<usize> {
+        self.core.max_keys()
     }
 
-    fn check_impl<Q>(&self, key: &Q, cost: u64) -> RateLimitDecision
-    where
-        K: Borrow<Q>,
-        Q: Hash + Ord + ToKey<K> + ?Sized,
-    {
-        if cost == 0 {
-            return zero_cost_decision(self.params.capacity);
-        }
+    /// Returns what happens to a new key once the key cap is reached.
+    #[inline]
+    pub fn key_limit_policy(&self) -> KeyLimitPolicy {
+        self.core.key_limit_policy()
+    }
 
-        let now = self.now_nanos();
-
-        if cost > self.params.capacity {
-            let existing_tat = self.shards.with_existing(key, |state| state.raw_tat());
-            return self.params.unfulfillable_decision(existing_tat, now);
-        }
-
-        let track_access = if let Some(ttl) = self.idle_ttl {
-            let ttl_nanos = duration_to_nanos_sat(ttl);
-            let emission = self.params.emission_interval_nanos;
-            self.shards.maybe_cleanup(CLEANUP_SAMPLE_MASK, |state| {
-                state.is_evictable(now, ttl_nanos, emission)
-            });
-            true
-        } else {
-            false
-        };
-
-        self.shards.with_or_insert(
-            key,
-            || AtomicTatState::new(now),
-            |state| state.try_consume(&self.params, now, cost, track_access),
-        )
+    /// Returns the time source this bucket reads.
+    #[inline]
+    pub fn clock(&self) -> &C {
+        self.core.clock()
     }
 }
 
-impl<K: RateLimitKey> fmt::Debug for LeakyBucket<K> {
+impl<K: RateLimitKey, C: Clock> fmt::Debug for LeakyBucket<K, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LeakyBucket")
-            .field("capacity", &self.params.capacity)
+            .field("capacity", &self.core.params.capacity)
             .field("leak_rate_per_second", &self.leak_rate_per_second)
             .field(
                 "emission_interval_nanos",
-                &self.params.emission_interval_nanos,
+                &self.core.params.emission_interval_nanos,
             )
-            .field("idle_ttl", &self.idle_ttl)
-            .field("tracked_keys", &self.shards.len())
+            .field("idle_ttl", &self.core.idle_ttl)
+            .field("max_keys", &self.core.max_keys())
+            .field("tracked_keys", &self.core.len())
             .finish()
     }
 }
 
-impl<K: RateLimitKey> super::private::Sealed for LeakyBucket<K> {}
+impl<K: RateLimitKey, C: Clock> super::private::Sealed for LeakyBucket<K, C> {}
 
-impl<K: RateLimitKey> Algorithm for LeakyBucket<K> {
+impl<K: RateLimitKey, C: Clock> Algorithm for LeakyBucket<K, C> {
     type Key = K;
 
     #[inline]
@@ -232,7 +254,28 @@ impl<K: RateLimitKey> Algorithm for LeakyBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + fmt::Debug + ToKey<Self::Key> + ?Sized,
     {
-        self.check_impl(key, cost)
+        self.core.check(key, cost).0
+    }
+
+    #[inline]
+    fn check_with_admission<Q>(&self, key: &Q, cost: u64) -> (RateLimitDecision, KeyAdmission)
+    where
+        Self::Key: Borrow<Q>,
+        Q: Hash + Ord + fmt::Debug + ToKey<Self::Key> + ?Sized,
+    {
+        self.core.check(key, cost)
+    }
+
+    fn refund<Q>(&self, key: &Q, tokens: u64) -> u64
+    where
+        Self::Key: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        self.core.refund(key, tokens)
+    }
+
+    fn refund_overflow(&self, tokens: u64) -> u64 {
+        self.core.refund_overflow(tokens)
     }
 
     fn peek<Q>(&self, key: &Q) -> RateLimitDecision
@@ -240,10 +283,7 @@ impl<K: RateLimitKey> Algorithm for LeakyBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + ?Sized,
     {
-        let now = self.now_nanos();
-        self.shards
-            .with_existing(key, |state| state.peek(&self.params, now))
-            .unwrap_or_else(|| self.params.untouched_decision())
+        self.core.peek(key)
     }
 
     fn reset<Q>(&self, key: &Q) -> bool
@@ -251,26 +291,19 @@ impl<K: RateLimitKey> Algorithm for LeakyBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + ?Sized,
     {
-        self.shards.remove(key)
+        self.core.reset(key)
     }
 
     fn clear(&self) {
-        self.shards.clear();
+        self.core.clear();
     }
 
     fn len(&self) -> usize {
-        self.shards.len()
+        self.core.len()
     }
 
     fn cleanup(&self) -> usize {
-        let Some(ttl) = self.idle_ttl else {
-            return 0;
-        };
-        let now = self.now_nanos();
-        let ttl_nanos = duration_to_nanos_sat(ttl);
-        let emission = self.params.emission_interval_nanos;
-        self.shards
-            .cleanup_all(|state| state.is_evictable(now, ttl_nanos, emission))
+        self.core.cleanup()
     }
 }
 

@@ -4,7 +4,8 @@
 //! with per-instance seeded `ahash` routing and bounded round-robin TTL eviction,
 //! integer refill helpers, HTTP delay rounding, and stack IP formatting.
 
-use crate::algorithm::{RateLimitKey, ToKey};
+use crate::algorithm::{KeyAdmission, KeyLimitPolicy, RateLimitKey, ToKey};
+use crate::clock::Clock;
 use crate::limiter::RateLimitDecision;
 use ahash::RandomState as AHashRandomState;
 use flurry::HashMap as FlurryHashMap;
@@ -76,7 +77,14 @@ pub(crate) fn duration_to_nanos_sat(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-/// Build an OS-seeded `ahash::RandomState` without requiring `getrandom`.
+/// Build a `RandomState`-seeded `ahash::RandomState` for shard routing.
+///
+/// The four seeds come from two `std::collections::hash_map::RandomState`
+/// values, which the standard library keys from the operating system's random
+/// source once per process and perturbs per instance. `with_seeds` uses only
+/// those run-time seeds, so which shard a key lands in is unpredictable per
+/// process and per limiter and does not depend on `ahash`'s compile-time
+/// constants.
 fn seeded_ahash() -> AHashRandomState {
     let s0 = StdRandomState::new();
     let s1 = StdRandomState::new();
@@ -88,34 +96,112 @@ fn seeded_ahash() -> AHashRandomState {
     )
 }
 
+/// One shard: a `flurry` map with `flurry`'s default hasher.
+///
+/// Only the routing above is seeded by this crate. Inside a shard `flurry`
+/// 0.5 hashes with its own `ahash` state, whose keys are fixed when `ahash` is
+/// compiled and varied per map instance; a bin that grows long becomes a tree,
+/// so lookups in one shard stay logarithmic whatever the keys.
+type Shard<K, V> = FlurryHashMap<K, Arc<V>>;
+
+/// Sentinel for "no key cap".
+const UNCAPPED: usize = usize::MAX;
+
 /// 256-shard concurrent map backed by `flurry::HashMap` with OS-seeded `ahash`
-/// shard routing and non-blocking round-robin TTL eviction.
+/// shard routing and in-shard hashing, non-blocking round-robin TTL eviction,
+/// and an optional hard cap on the number of keys.
 pub(crate) struct ShardedMap<K, V> {
-    shards: Box<[FlurryHashMap<K, Arc<V>>; NUM_SHARDS]>,
+    shards: Box<[Shard<K, V>; NUM_SHARDS]>,
     hasher: AHashRandomState,
     cleanup_cursor: AtomicUsize,
     cleanup_lock: AtomicBool,
+    /// Maximum number of keys, or [`UNCAPPED`].
+    max_keys: usize,
+    /// Slots reserved by inserts (only maintained when capped). A slot is
+    /// reserved before its entry is inserted and released after the entry is
+    /// removed, so `entries <= reserved <= max_keys` holds at every instant.
+    reserved: AtomicUsize,
+    /// Earliest time (clock nanos) of the next at-cap forced sweep.
+    next_forced_sweep_nanos: AtomicU64,
 }
 
 impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
     pub(crate) fn new() -> Self {
-        let shards: Vec<FlurryHashMap<K, Arc<V>>> =
-            (0..NUM_SHARDS).map(|_| FlurryHashMap::new()).collect();
-        let shards: Box<[FlurryHashMap<K, Arc<V>>; NUM_SHARDS]> = shards
+        Self::with_max_keys(UNCAPPED)
+    }
+
+    /// Creates a map that never holds more than `max_keys` keys
+    /// (`usize::MAX` means uncapped).
+    pub(crate) fn with_max_keys(max_keys: usize) -> Self {
+        let router = seeded_ahash();
+        let shards: Vec<Shard<K, V>> = (0..NUM_SHARDS).map(|_| FlurryHashMap::new()).collect();
+        let shards: Box<[Shard<K, V>; NUM_SHARDS]> = shards
             .into_boxed_slice()
             .try_into()
             .unwrap_or_else(|_| unreachable!("exact NUM_SHARDS elements"));
 
         Self {
             shards,
-            hasher: seeded_ahash(),
+            hasher: router,
             cleanup_cursor: AtomicUsize::new(0),
             cleanup_lock: AtomicBool::new(false),
+            max_keys,
+            reserved: AtomicUsize::new(0),
+            next_forced_sweep_nanos: AtomicU64::new(0),
+        }
+    }
+
+    /// The configured key cap, if any.
+    #[inline]
+    pub(crate) fn max_keys(&self) -> Option<usize> {
+        if self.max_keys == UNCAPPED {
+            None
+        } else {
+            Some(self.max_keys)
         }
     }
 
     #[inline]
-    pub(crate) fn shard_for<Q: Hash + ?Sized>(&self, key: &Q) -> &FlurryHashMap<K, Arc<V>> {
+    pub(crate) fn is_capped(&self) -> bool {
+        self.max_keys != UNCAPPED
+    }
+
+    /// `true` when a capped map has no free slot left.
+    #[inline]
+    pub(crate) fn is_full(&self) -> bool {
+        self.is_capped() && self.reserved.load(Ordering::Relaxed) >= self.max_keys
+    }
+
+    /// Reserve one slot, failing if the cap is reached.
+    #[inline]
+    fn try_reserve(&self) -> bool {
+        let mut current = self.reserved.load(Ordering::Relaxed);
+        loop {
+            if current >= self.max_keys {
+                return false;
+            }
+            match self.reserved.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Release `n` slots after their entries were removed (or never inserted).
+    #[inline]
+    fn release(&self, n: usize) {
+        if n != 0 && self.is_capped() {
+            self.reserved.fetch_sub(n, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn shard_for<Q: Hash + ?Sized>(&self, key: &Q) -> &Shard<K, V> {
         let hash = self.hasher.hash_one(key);
         let idx = (hash >> 56) as usize;
         &self.shards[idx]
@@ -123,6 +209,8 @@ impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
 
     /// Look up `key` or insert a fresh state constructed with `init`, then run `f`
     /// while holding the shard epoch guard (zero `Arc` refcount traffic on hits).
+    ///
+    /// Ignores the key cap; capped maps use [`Self::with_or_insert_capped`].
     #[inline]
     pub(crate) fn with_or_insert<Q, Init, F, R>(&self, key: &Q, init: Init, f: F) -> R
     where
@@ -146,6 +234,41 @@ impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
         f(state)
     }
 
+    /// Like [`Self::with_or_insert`], but a key that is not yet present is only
+    /// inserted if a slot can be reserved under the cap. Returns `None`, without
+    /// inserting or running `f`, when the cap is reached.
+    #[inline]
+    pub(crate) fn with_or_insert_capped<Q, Init, F, R>(
+        &self,
+        key: &Q,
+        init: Init,
+        f: F,
+    ) -> Option<R>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ToKey<K> + ?Sized,
+        Init: FnOnce() -> V,
+        F: FnOnce(&V) -> R,
+    {
+        let shard = self.shard_for(key);
+        let guard = shard.guard();
+        if let Some(existing) = shard.get(key, &guard) {
+            return Some(f(existing));
+        }
+        if !self.try_reserve() {
+            return None;
+        }
+        let outcome = shard.try_insert(key.to_key(), Arc::new(init()), &guard);
+        match outcome {
+            Ok(inserted) => Some(f(inserted)),
+            Err(not_inserted) => {
+                // Another thread inserted the same key first: give the slot back.
+                self.release(1);
+                Some(f(not_inserted.current))
+            }
+        }
+    }
+
     /// Read-only lookup without inserting if absent.
     #[inline]
     pub(crate) fn with_existing<Q, F, R>(&self, key: &Q, f: F) -> Option<R>
@@ -167,11 +290,22 @@ impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
     {
         let shard = self.shard_for(key);
         let guard = shard.guard();
-        shard.remove(key, &guard).is_some()
+        let removed = shard.remove(key, &guard).is_some();
+        if removed {
+            self.release(1);
+        }
+        removed
     }
 
     /// Clear all shards.
     pub(crate) fn clear(&self) {
+        if self.is_capped() {
+            // Remove entry by entry so every freed slot is released exactly
+            // once, even while other threads insert.
+            let removed = self.cleanup_all(|_| true);
+            debug_assert!(removed <= self.max_keys);
+            return;
+        }
         for shard in self.shards.iter() {
             let guard = shard.guard();
             shard.clear(&guard);
@@ -193,21 +327,65 @@ impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
         if (fast_random() & sample_period_mask) != 0 {
             return;
         }
+        self.sweep_batch(&should_evict);
+    }
+
+    /// Sweep the next [`CLEANUP_BATCH_SHARDS`] shards unless another thread is
+    /// already sweeping. Returns the number of removed keys.
+    fn sweep_batch<P>(&self, should_evict: &P) -> usize
+    where
+        P: Fn(&V) -> bool,
+    {
         if self
             .cleanup_lock
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
-            return;
+            return 0;
         }
         let start = self
             .cleanup_cursor
             .fetch_add(CLEANUP_BATCH_SHARDS, Ordering::Relaxed);
+        let mut removed = 0;
         for offset in 0..CLEANUP_BATCH_SHARDS {
             let idx = (start.wrapping_add(offset)) & (NUM_SHARDS - 1);
-            Self::sweep_shard(&self.shards[idx], &should_evict);
+            removed += Self::sweep_shard(&self.shards[idx], should_evict);
         }
         self.cleanup_lock.store(false, Ordering::Release);
+        self.release(removed);
+        removed
+    }
+
+    /// At-cap reclaim: sweep one batch of shards for evictable entries, at most
+    /// once per `min_interval_nanos` so that a flood of new keys cannot turn
+    /// every refused insert into a sweep. Returns the number of removed keys.
+    #[cold]
+    pub(crate) fn forced_cleanup<P>(
+        &self,
+        now_nanos: u64,
+        min_interval_nanos: u64,
+        should_evict: P,
+    ) -> usize
+    where
+        P: Fn(&V) -> bool,
+    {
+        let next = self.next_forced_sweep_nanos.load(Ordering::Relaxed);
+        if now_nanos < next {
+            return 0;
+        }
+        if self
+            .next_forced_sweep_nanos
+            .compare_exchange(
+                next,
+                now_nanos.saturating_add(min_interval_nanos.max(1)),
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            )
+            .is_err()
+        {
+            return 0;
+        }
+        self.sweep_batch(&should_evict)
     }
 
     /// Deterministic sweep of all 256 shards, returning the number of removed keys.
@@ -219,10 +397,11 @@ impl<K: RateLimitKey, V: Send + Sync + 'static> ShardedMap<K, V> {
         for shard in self.shards.iter() {
             removed += Self::sweep_shard(shard, &should_evict);
         }
+        self.release(removed);
         removed
     }
 
-    fn sweep_shard<P>(shard: &FlurryHashMap<K, Arc<V>>, should_evict: &P) -> usize
+    fn sweep_shard<P>(shard: &Shard<K, V>, should_evict: &P) -> usize
     where
         P: Fn(&V) -> bool,
     {
@@ -308,6 +487,20 @@ impl TatParams {
             } else {
                 Some(Duration::ZERO)
             },
+        }
+    }
+
+    /// Decision for a new key that a capped limiter refused to track.
+    /// Nothing is consumed; `retry_after` is `None` because room for the key
+    /// does not free up on a schedule the limiter can state.
+    #[inline]
+    pub(crate) fn refused_decision(&self) -> RateLimitDecision {
+        RateLimitDecision {
+            permitted: false,
+            retry_after: None,
+            remaining: Some(0),
+            limit: self.capacity,
+            reset: None,
         }
     }
 
@@ -522,6 +715,380 @@ impl AtomicTatState {
             }
         }
     }
+
+    /// Put up to `tokens` tokens back, never raising the bucket above capacity.
+    ///
+    /// With a replenishing bucket the Theoretical Arrival Time moves earlier by
+    /// `tokens * emission_interval`, but never earlier than `now_nanos` (a TAT
+    /// at or before `now` already means "full"). Returns the number of tokens
+    /// accepted, counting a token that only partly fitted as accepted, so
+    /// `tokens - accepted` never overstates what was left over.
+    pub(crate) fn refund(&self, params: &TatParams, now_nanos: u64, tokens: u64) -> u64 {
+        if tokens == 0 {
+            return 0;
+        }
+
+        if params.emission_interval_nanos == 0 {
+            loop {
+                let consumed = self.tat_nanos.load(Ordering::Relaxed);
+                let accepted = tokens.min(consumed);
+                if accepted == 0 {
+                    return 0;
+                }
+                if self
+                    .tat_nanos
+                    .compare_exchange_weak(
+                        consumed,
+                        consumed - accepted,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    return accepted;
+                }
+            }
+        }
+
+        let t = u128::from(params.emission_interval_nanos);
+        let wanted = u128::from(tokens) * t;
+        loop {
+            let current_tat = self.tat_nanos.load(Ordering::Relaxed);
+            if current_tat <= now_nanos {
+                return 0;
+            }
+            let debt = u128::from(current_tat - now_nanos);
+            let applied = wanted.min(debt);
+            // `applied <= debt <= u64::MAX`, so the cast is lossless.
+            let new_tat = current_tat - applied as u64;
+            if self
+                .tat_nanos
+                .compare_exchange_weak(current_tat, new_tat, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                // `applied <= tokens * t`, so the quotient is at most `tokens`.
+                return applied.div_ceil(t) as u64;
+            }
+        }
+    }
+
+    /// Claim the whole tokens of refill that a full bucket could not hold.
+    ///
+    /// A replenishing bucket whose TAT lies before `now_nanos` has been full
+    /// for `now - TAT`; that idle time is refill it had no room for. This moves
+    /// the TAT forward by a whole number of emission intervals (the bucket
+    /// stays full) and returns that number, so each nanosecond of overflow is
+    /// claimed at most once. Buckets that never replenish return `0`.
+    pub(crate) fn drain_overflow(&self, params: &TatParams, now_nanos: u64) -> u64 {
+        let t = params.emission_interval_nanos;
+        if t == 0 {
+            return 0;
+        }
+        loop {
+            let current_tat = self.tat_nanos.load(Ordering::Relaxed);
+            if current_tat >= now_nanos {
+                return 0;
+            }
+            let tokens = (now_nanos - current_tat) / t;
+            if tokens == 0 {
+                return 0;
+            }
+            // `tokens * t <= now - current_tat`, so this cannot overflow.
+            let new_tat = current_tat + tokens * t;
+            if self
+                .tat_nanos
+                .compare_exchange_weak(current_tat, new_tat, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                return tokens;
+            }
+        }
+    }
+
+    /// Time from `now_nanos` until `tokens` tokens can be taken at once.
+    ///
+    /// `Some(Duration::ZERO)` if they are available now, `None` if they never
+    /// will be (`tokens > capacity`, or a bucket that never replenishes and
+    /// holds fewer).
+    pub(crate) fn time_until(
+        &self,
+        params: &TatParams,
+        now_nanos: u64,
+        tokens: u64,
+    ) -> Option<Duration> {
+        if tokens == 0 {
+            return Some(Duration::ZERO);
+        }
+        if tokens > params.capacity {
+            return None;
+        }
+        if params.emission_interval_nanos == 0 {
+            let consumed = self.tat_nanos.load(Ordering::Relaxed);
+            return (params.capacity.saturating_sub(consumed) >= tokens).then_some(Duration::ZERO);
+        }
+        let t = u128::from(params.emission_interval_nanos);
+        let current_tat = u128::from(self.tat_nanos.load(Ordering::Relaxed));
+        let ready_at = current_tat + u128::from(tokens) * t;
+        let allow_at_most = u128::from(now_nanos) + params.tau_nanos;
+        let wait = ready_at.saturating_sub(allow_at_most);
+        Some(Duration::from_nanos(wait.min(u128::from(u64::MAX)) as u64))
+    }
+
+    /// Restore the bucket to full. With a replenishing bucket the TAT becomes
+    /// `now_nanos`, which also discards any overflow accrued before `now`.
+    pub(crate) fn reset(&self, params: &TatParams, now_nanos: u64) {
+        let value = if params.emission_interval_nanos == 0 {
+            0
+        } else {
+            now_nanos
+        };
+        self.tat_nanos.store(value, Ordering::Release);
+    }
+}
+
+/// Mask for amortized round-robin shard cleanup (`1` in `16` checks sweeps `16` shards).
+const CLEANUP_SAMPLE_MASK: u64 = 15;
+
+/// At the key cap, forced sweeps run at most once per `idle_ttl / 256`. Each
+/// sweeps 16 of the 256 shards, so the whole map is covered every `idle_ttl / 16`.
+const FORCED_SWEEPS_PER_TTL: u64 = 256;
+
+/// Predicate for idle eviction at `now`: idle for `ttl` and fully recovered.
+#[inline]
+fn evictable_at(emission: u64, now: u64, ttl: Duration) -> impl Fn(&AtomicTatState) -> bool {
+    let ttl_nanos = duration_to_nanos_sat(ttl);
+    move |state| state.is_evictable(now, ttl_nanos, emission)
+}
+
+/// Keyed GCRA state shared by [`TokenBucket`](super::TokenBucket) and
+/// [`LeakyBucket`](super::LeakyBucket): the sharded map, the clock, idle
+/// eviction, and the optional key cap with its shared overflow bucket.
+pub(crate) struct TatCore<K, C> {
+    pub(crate) params: TatParams,
+    clock: C,
+    pub(crate) idle_ttl: Option<Duration>,
+    shards: ShardedMap<K, AtomicTatState>,
+    policy: KeyLimitPolicy,
+    /// Shared bucket for keys over the cap (used with `SharedOverflow` only).
+    overflow: AtomicTatState,
+}
+
+impl<K: RateLimitKey, C: Clock> TatCore<K, C> {
+    pub(crate) fn new(params: TatParams, clock: C) -> Self {
+        Self {
+            params,
+            clock,
+            idle_ttl: None,
+            shards: ShardedMap::new(),
+            policy: KeyLimitPolicy::default(),
+            overflow: AtomicTatState::new(0),
+        }
+    }
+
+    /// Swap the time source. Tracked state is timed against the old clock, so
+    /// it is discarded.
+    pub(crate) fn with_clock<C2: Clock>(self, clock: C2) -> TatCore<K, C2> {
+        TatCore {
+            params: self.params,
+            clock,
+            idle_ttl: self.idle_ttl,
+            shards: ShardedMap::with_max_keys(self.shards.max_keys),
+            policy: self.policy,
+            overflow: AtomicTatState::new(0),
+        }
+    }
+
+    /// Cap the number of tracked keys. Tracked state is discarded.
+    pub(crate) fn with_max_keys(mut self, max_keys: usize, policy: KeyLimitPolicy) -> Self {
+        // `usize::MAX` is the "uncapped" sentinel; a cap that large is the same thing.
+        self.shards = ShardedMap::with_max_keys(max_keys);
+        self.policy = policy;
+        self.overflow = AtomicTatState::new(0);
+        self
+    }
+
+    #[inline]
+    pub(crate) fn max_keys(&self) -> Option<usize> {
+        self.shards.max_keys()
+    }
+
+    #[inline]
+    pub(crate) fn key_limit_policy(&self) -> KeyLimitPolicy {
+        self.policy
+    }
+
+    #[inline]
+    pub(crate) fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    #[inline]
+    fn now_nanos(&self) -> u64 {
+        duration_to_nanos_sat(self.clock.now())
+    }
+
+    /// Check `cost` tokens for `key` and report which bucket answered.
+    #[inline]
+    pub(crate) fn check<Q>(&self, key: &Q, cost: u64) -> (RateLimitDecision, KeyAdmission)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ToKey<K> + ?Sized,
+    {
+        if cost == 0 {
+            return (
+                zero_cost_decision(self.params.capacity),
+                KeyAdmission::Tracked,
+            );
+        }
+
+        let now = self.now_nanos();
+
+        if cost > self.params.capacity {
+            let existing_tat = self.shards.with_existing(key, |state| state.raw_tat());
+            return (
+                self.params.unfulfillable_decision(existing_tat, now),
+                KeyAdmission::Tracked,
+            );
+        }
+
+        let track_access = if let Some(ttl) = self.idle_ttl {
+            self.shards.maybe_cleanup(
+                CLEANUP_SAMPLE_MASK,
+                evictable_at(self.params.emission_interval_nanos, now, ttl),
+            );
+            true
+        } else {
+            false
+        };
+
+        if self.shards.is_capped() {
+            return self.check_capped(key, cost, now, track_access);
+        }
+
+        let decision = self.shards.with_or_insert(
+            key,
+            || AtomicTatState::new(now),
+            |state| state.try_consume(&self.params, now, cost, track_access),
+        );
+        (decision, KeyAdmission::Tracked)
+    }
+
+    fn check_capped<Q>(
+        &self,
+        key: &Q,
+        cost: u64,
+        now: u64,
+        track_access: bool,
+    ) -> (RateLimitDecision, KeyAdmission)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ToKey<K> + ?Sized,
+    {
+        let consume =
+            |state: &AtomicTatState| state.try_consume(&self.params, now, cost, track_access);
+
+        if let Some(decision) =
+            self.shards
+                .with_or_insert_capped(key, || AtomicTatState::new(now), consume)
+        {
+            return (decision, KeyAdmission::Tracked);
+        }
+
+        // The cap is reached and `key` is new. Idle eviction may be able to make room.
+        if let Some(ttl) = self.idle_ttl {
+            let interval = duration_to_nanos_sat(ttl) / FORCED_SWEEPS_PER_TTL;
+            let freed = self.shards.forced_cleanup(
+                now,
+                interval,
+                evictable_at(self.params.emission_interval_nanos, now, ttl),
+            );
+            if freed > 0 {
+                if let Some(decision) =
+                    self.shards
+                        .with_or_insert_capped(key, || AtomicTatState::new(now), consume)
+                {
+                    return (decision, KeyAdmission::Tracked);
+                }
+            }
+        }
+
+        match self.policy {
+            KeyLimitPolicy::Refuse => (self.params.refused_decision(), KeyAdmission::Refused),
+            KeyLimitPolicy::SharedOverflow => (
+                self.overflow.try_consume(&self.params, now, cost, false),
+                KeyAdmission::Overflow,
+            ),
+        }
+    }
+
+    pub(crate) fn peek<Q>(&self, key: &Q) -> RateLimitDecision
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        let now = self.now_nanos();
+        if let Some(decision) = self
+            .shards
+            .with_existing(key, |state| state.peek(&self.params, now))
+        {
+            return decision;
+        }
+        if self.shards.is_full() {
+            return match self.policy {
+                KeyLimitPolicy::Refuse => self.params.refused_decision(),
+                KeyLimitPolicy::SharedOverflow => self.overflow.peek(&self.params, now),
+            };
+        }
+        self.params.untouched_decision()
+    }
+
+    pub(crate) fn refund<Q>(&self, key: &Q, tokens: u64) -> u64
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        if tokens == 0 {
+            return 0;
+        }
+        let now = self.now_nanos();
+        self.shards
+            .with_existing(key, |state| state.refund(&self.params, now, tokens))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn refund_overflow(&self, tokens: u64) -> u64 {
+        if tokens == 0 || !self.shards.is_capped() || self.policy != KeyLimitPolicy::SharedOverflow
+        {
+            return 0;
+        }
+        self.overflow.refund(&self.params, self.now_nanos(), tokens)
+    }
+
+    pub(crate) fn reset<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        self.shards.remove(key)
+    }
+
+    pub(crate) fn clear(&self) {
+        self.shards.clear();
+        self.overflow.reset(&self.params, self.now_nanos());
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.shards.len()
+    }
+
+    pub(crate) fn cleanup(&self) -> usize {
+        let Some(ttl) = self.idle_ttl else {
+            return 0;
+        };
+        let now = self.now_nanos();
+        self.shards
+            .cleanup_all(evictable_at(self.params.emission_interval_nanos, now, ttl))
+    }
 }
 
 /// Scaled tokens accrued over `elapsed_nanos` at `rate_scaled` per second.
@@ -693,5 +1260,205 @@ impl Eq for StackIp {}
 impl Hash for StackIp {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.as_str().hash(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::sync::Barrier;
+
+    type Map = ShardedMap<u64, AtomicTatState>;
+
+    fn insert(map: &Map, key: u64) -> bool {
+        map.with_or_insert_capped(&key, || AtomicTatState::new(0), |_| ())
+            .is_some()
+    }
+
+    fn shard_index(map: &Map, key: u64) -> usize {
+        (map.hasher.hash_one(key) >> 56) as usize
+    }
+
+    #[test]
+    fn routing_is_seeded_per_instance_at_run_time() {
+        // Shard routing: the same key lands in a different shard from one
+        // instance to the next, so the seed is not a build-time constant.
+        let routes: HashSet<usize> = (0..64).map(|_| shard_index(&Map::new(), 12_345)).collect();
+        assert!(
+            routes.len() > 16,
+            "64 instances routed one key to only {} distinct shards",
+            routes.len()
+        );
+
+        // Every call to `seeded_ahash()` yields a different state.
+        let states: HashSet<u64> = (0..64)
+            .map(|_| seeded_ahash().hash_one(12_345u64))
+            .collect();
+        assert_eq!(states.len(), 64);
+
+        // Printed so that two runs of this test can be compared by hand:
+        // the values differ from process to process.
+        println!(
+            "route={} hash={:016x}",
+            shard_index(&Map::new(), 12_345),
+            seeded_ahash().hash_one(12_345u64)
+        );
+    }
+
+    #[test]
+    fn uncapped_map_does_not_count_slots() {
+        let map = Map::new();
+        assert!(!map.is_capped());
+        assert_eq!(map.max_keys(), None);
+        for key in 0..100u64 {
+            map.with_or_insert(&key, || AtomicTatState::new(0), |_| ());
+        }
+        assert!(map.remove(&3));
+        assert!(!map.is_full());
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 0);
+        map.clear();
+        assert_eq!(map.len(), 0);
+    }
+
+    #[test]
+    fn reserved_slots_track_entries_exactly() {
+        let map = Map::with_max_keys(10);
+        assert_eq!(map.max_keys(), Some(10));
+        for key in 0..25u64 {
+            assert_eq!(insert(&map, key), key < 10);
+        }
+        assert!(map.is_full());
+        assert_eq!(map.len(), 10);
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 10);
+
+        // Existing keys are still served at the cap.
+        assert!(insert(&map, 4));
+
+        assert!(map.remove(&4));
+        assert!(!map.remove(&4));
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 9);
+        assert!(!map.is_full());
+
+        assert_eq!(map.cleanup_all(|_| true), 9);
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 0);
+
+        for key in 0..10u64 {
+            assert!(insert(&map, key));
+        }
+        map.clear();
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn forced_cleanup_is_throttled() {
+        // 4096 keys spread over all 256 shards; everything is evictable.
+        let map = Map::with_max_keys(4_096);
+        for key in 0..4_096u64 {
+            assert!(insert(&map, key));
+        }
+
+        // The first forced sweep at the cap covers 16 of 256 shards.
+        let first = map.forced_cleanup(1_000, 100, |_| true);
+        assert!(first > 0 && first < 4_096, "swept {first}");
+        assert_eq!(map.len(), 4_096 - first);
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 4_096 - first);
+
+        // Until the interval has passed, further calls do nothing at all.
+        for now in [1_000, 1_001, 1_050, 1_099, 0] {
+            assert_eq!(map.forced_cleanup(now, 100, |_| true), 0);
+        }
+        assert_eq!(map.len(), 4_096 - first);
+
+        // 16 sweeps, one interval apart, cover every shard.
+        let mut now = 1_000;
+        for _ in 0..15 {
+            now += 100;
+            let _ = map.forced_cleanup(now, 100, |_| true);
+        }
+        assert_eq!(map.len(), 0);
+        assert_eq!(map.reserved.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn slots_never_leak_under_concurrent_insert_remove_and_sweep() {
+        const THREADS: u64 = 12;
+        const MAX_KEYS: usize = 50;
+
+        for _ in 0..5 {
+            let map = Arc::new(Map::with_max_keys(MAX_KEYS));
+            let barrier = Arc::new(Barrier::new(THREADS as usize));
+            let handles: Vec<_> = (0..THREADS)
+                .map(|thread| {
+                    let (map, barrier) = (map.clone(), barrier.clone());
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let mut state = thread + 1;
+                        for i in 0..20_000u64 {
+                            state = state
+                                .wrapping_mul(6_364_136_223_846_793_005)
+                                .wrapping_add(1_442_695_040_888_963_407);
+                            let key = (state >> 33) % 120;
+                            match i % 8 {
+                                0..=4 => {
+                                    let _ = insert(&map, key);
+                                }
+                                5 | 6 => {
+                                    let _ = map.remove(&key);
+                                }
+                                _ => {
+                                    let _ = map.forced_cleanup(i, 3, |_| true);
+                                }
+                            }
+                            // The hard bound, at every step of every thread.
+                            assert!(map.reserved.load(Ordering::Relaxed) <= MAX_KEYS);
+                        }
+                    })
+                })
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+
+            // Quiescent: every reserved slot is an entry and vice versa.
+            assert_eq!(map.reserved.load(Ordering::Relaxed), map.len());
+            assert!(map.len() <= MAX_KEYS);
+        }
+    }
+
+    #[test]
+    fn refund_and_drain_arithmetic_at_the_edges() {
+        let (params, _, _) = TatParams::from_rate_per_sec(10, 1_000_000_000);
+        assert_eq!(params.emission_interval_nanos, 1);
+        let state = AtomicTatState::new(0);
+
+        // Refund on a full bucket, including at the end of time.
+        for now in [0, 1, u64::MAX] {
+            assert_eq!(state.refund(&params, now, u64::MAX), 0);
+        }
+
+        // TAT at the very top of the range: nothing wraps.
+        let _ = state.try_consume(&params, u64::MAX - 5, 10, false);
+        assert_eq!(state.raw_tat(), u64::MAX);
+        assert_eq!(state.refund(&params, u64::MAX - 5, u64::MAX), 5);
+        assert_eq!(state.raw_tat(), u64::MAX - 5);
+        assert_eq!(state.drain_overflow(&params, u64::MAX), 5);
+        assert_eq!(state.drain_overflow(&params, u64::MAX), 0);
+        assert_eq!(
+            state.time_until(&params, 0, 10),
+            Some(Duration::from_nanos(u64::MAX))
+        );
+
+        // Largest interval and capacity: products are computed in 128 bits.
+        let params = TatParams::from_emission_interval(u64::MAX, Duration::MAX);
+        let state = AtomicTatState::new(0);
+        assert_eq!(state.refund(&params, 0, u64::MAX), 0);
+        assert_eq!(
+            state.time_until(&params, 0, MAX_TAT_BURST),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(state.drain_overflow(&params, u64::MAX), 1);
+        assert_eq!(state.raw_tat(), u64::MAX);
     }
 }

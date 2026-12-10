@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-09
+
+Four opt-in features: a key cap, refunds, a single-bucket primitive and pluggable clocks. Existing constructors, type names and default behaviour are unchanged. The committed `Cargo.lock` is refreshed; the crate's `Cargo.toml` dependency requirements are unchanged.
+
+### Added
+
+- **Key cap.** `RateLimiterBuilder::max_keys(n)` (and `TokenBucket::with_max_keys` / `LeakyBucket::with_max_keys`) puts a hard limit on the number of keys a limiter tracks. The limit holds under concurrent inserts: the map never contains more than `n` keys. Keys that already have a bucket are unaffected. A new key that does not fit is handled by the new `KeyLimitPolicy`: `Refuse` (default; the check is denied with `retry_after: None` and nothing is consumed) or `SharedOverflow` (all keys without a bucket of their own share one overflow bucket). Room is freed by `reset`, `clear`, `cleanup` and idle-TTL eviction; with an idle TTL, a new key that meets a full map also triggers a bounded sweep (16 of 256 shards, at most once per `idle_ttl / 256`). Off by default; a limiter without a cap takes the same path as before.
+- `RateLimiter::check_with_admission` (and `Algorithm::check_with_admission`) returns the decision together with a `KeyAdmission` (`Tracked`, `Overflow` or `Refused`) saying which bucket answered. `RateLimiterBuilder::key_limit_policy`, `TokenBucket::max_keys` / `key_limit_policy` and the `LeakyBucket` equivalents expose the configuration.
+- **Refunds.** `RateLimiter::refund(key, tokens)` (and `Algorithm::refund`) puts tokens back after a permitted check whose request was not served. For `TokenBucket` and `LeakyBucket` it is the exact inverse of the check (the Theoretical Arrival Time moves back by `tokens * emission_interval`), it never raises a bucket above its capacity, and it does nothing for a key that is no longer tracked. It returns the number of tokens accepted. `RateLimiter::refund_overflow` does the same for the shared overflow bucket.
+- **`Bucket`.** A single lock-free GCRA bucket without the key map or the clock; the caller passes the time. `check`, `check_with_cost`, `peek`, `available`, `time_until_available`, `refund`, `reset`, and for spill composition `drain_overflow` (claims, exactly once, the refill a full bucket could not hold) and `spill_into` (moves it into another bucket).
+- **Clocks.** The `Clock` trait with `TokioClock` (the default, same behaviour as before), `StdClock` and `ManualClock`. `TokenBucket`, `LeakyBucket` and `ProbabilisticTokenBucket` take the clock as a second type parameter that defaults to `TokioClock`, and gain `with_clock` and `clock`; `RateLimiterBuilder::build_with_key_and_clock` builds a limiter on a given clock. Existing constructors and type names are unchanged.
+
+### Changed
+
+- `Algorithm` (sealed) gained the required method `refund` and the provided methods `check_with_admission` and `refund_overflow`.
+- The `Debug` output of `TokenBucket` and `LeakyBucket` includes `max_keys`.
+
+### Security
+
+These are `Cargo.lock` changes. Cargo ignores the lockfile of a dependency, so an application resolves its own versions: run `cargo update` there to take the same fixes.
+
+- `serde_json`: `1.0.154` → `1.0.157`, clearing RUSTSEC-2026-0649 (deserializing `RawValue` from a `Map` skips JSON validation), RUSTSEC-2026-0650 (parsing `Value` from untrusted input can overflow the stack) and RUSTSEC-2026-0659 (deserializing a `bool` map key can produce a non-UTF-8 error message). This crate does not call `serde_json`. It is a dev-dependency, and with the `middleware` feature it is in the dependency tree through `axum`.
+- `rustix`: `1.1.4` → `1.1.6`, clearing RUSTSEC-2026-0486 (the xattr functions mark unwritten bytes as initialized when given a zero-length buffer). `rustix` is reached only through `tempfile` in the build of the `examples/grpc-hello` demo crate, so the published library was not affected.
+
+### Dependencies
+
+Updated locked dependency versions (`Cargo.lock` only). The first six are from Dependabot PR #32, at the latest patch release where a later one exists:
+
+- `ahash`: `0.8.12` → `0.8.16`
+- `http`: `1.5.0` → `1.6.0`
+- `hyper`: `1.12.0` → `1.13.1`
+- `pin-project-lite`: `0.2.18` → `0.2.19` (`0.2.18` was yanked)
+- `redis`: `1.8.2` → `1.8.4`
+- `scc`: `3.9.1` → `3.9.4`
+- `serde`, `serde_core`, `serde_derive`: `1.0.229` → `1.0.230` (`1.0.229` was yanked)
+
 ## [0.11.4] - 2026-11-29
 
 No source or API changes. The crate's `Cargo.toml` dependency requirements are unchanged; this release refreshes the committed `Cargo.lock`.

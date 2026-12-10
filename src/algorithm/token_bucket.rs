@@ -1,19 +1,13 @@
 //! Token bucket rate limiting algorithm implementation.
 
-use crate::algorithm::internal::{
-    duration_to_nanos_sat, zero_cost_decision, AtomicTatState, ShardedMap, TatParams,
-};
-use crate::algorithm::{Algorithm, RateLimitKey, ToKey};
+use crate::algorithm::internal::{TatCore, TatParams};
+use crate::algorithm::{Algorithm, KeyAdmission, KeyLimitPolicy, RateLimitKey, ToKey};
+use crate::clock::{Clock, TokioClock};
 use crate::limiter::RateLimitDecision;
 use std::borrow::Borrow;
 use std::fmt;
 use std::hash::Hash;
-use std::marker::PhantomData;
 use std::time::Duration;
-use tokio::time::Instant;
-
-/// Mask for amortized round-robin shard cleanup (`1` in `16` checks sweeps `16` shards).
-const CLEANUP_SAMPLE_MASK: u64 = 15;
 
 /// Token bucket rate limiting algorithm backed by single-word lock-free GCRA
 /// Theoretical Arrival Time (TAT) accounting.
@@ -32,13 +26,12 @@ const CLEANUP_SAMPLE_MASK: u64 = 15;
 ///   - Optional `idle_ttl` evicts idle keys via bounded round-robin shard sweeps once their
 ///     quota has fully recovered (preventing premature eviction from resetting an exhausted quota),
 ///     or deterministically via [`Algorithm::cleanup`].
-pub struct TokenBucket<K: RateLimitKey = String> {
-    params: TatParams,
+///   - Optional hard cap on the number of tracked keys via [`TokenBucket::with_max_keys`].
+/// - **Time**: read through a [`Clock`] (`C`, [`TokioClock`] by default); swap it with
+///   [`TokenBucket::with_clock`].
+pub struct TokenBucket<K: RateLimitKey = String, C: Clock = TokioClock> {
+    core: TatCore<K, C>,
     refill_rate_per_second: u64,
-    reference_instant: Instant,
-    idle_ttl: Option<Duration>,
-    shards: ShardedMap<K, AtomicTatState>,
-    _key: PhantomData<fn() -> K>,
 }
 
 impl TokenBucket<String> {
@@ -126,12 +119,8 @@ impl<K: RateLimitKey> TokenBucket<K> {
     pub fn new_with_key(capacity: u64, refill_rate_per_second: u64) -> Self {
         let (params, _, safe_rate) = TatParams::from_rate_per_sec(capacity, refill_rate_per_second);
         Self {
-            params,
+            core: TatCore::new(params, TokioClock::new()),
             refill_rate_per_second: safe_rate,
-            reference_instant: Instant::now(),
-            idle_ttl: None,
-            shards: ShardedMap::new(),
-            _key: PhantomData,
         }
     }
 
@@ -142,7 +131,7 @@ impl<K: RateLimitKey> TokenBucket<K> {
         idle_ttl: Duration,
     ) -> Self {
         let mut bucket = Self::new_with_key(capacity, refill_rate_per_second);
-        bucket.idle_ttl = Some(idle_ttl);
+        bucket.core.idle_ttl = Some(idle_ttl);
         bucket
     }
 
@@ -153,12 +142,8 @@ impl<K: RateLimitKey> TokenBucket<K> {
             .checked_div(params.emission_interval_nanos)
             .unwrap_or(0);
         Self {
-            params,
+            core: TatCore::new(params, TokioClock::new()),
             refill_rate_per_second: rate_approx,
-            reference_instant: Instant::now(),
-            idle_ttl: None,
-            shards: ShardedMap::new(),
-            _key: PhantomData,
         }
     }
 
@@ -169,84 +154,140 @@ impl<K: RateLimitKey> TokenBucket<K> {
         idle_ttl: Duration,
     ) -> Self {
         let mut bucket = Self::with_period_and_key(capacity, replenish_interval);
-        bucket.idle_ttl = Some(idle_ttl);
+        bucket.core.idle_ttl = Some(idle_ttl);
         bucket
+    }
+}
+
+impl<K: RateLimitKey, C: Clock> TokenBucket<K, C> {
+    /// Replaces the time source, returning a bucket that reads `clock`.
+    ///
+    /// Call this while constructing the bucket: state tracked so far is timed
+    /// against the previous clock and is discarded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tokio_rate_limit::algorithm::{Algorithm, TokenBucket};
+    /// use tokio_rate_limit::clock::ManualClock;
+    ///
+    /// let clock = ManualClock::new();
+    /// let bucket = TokenBucket::new(1, 10).with_clock(clock.clone());
+    ///
+    /// assert!(bucket.check("client").permitted);
+    /// assert!(!bucket.check("client").permitted);
+    /// clock.advance(Duration::from_millis(100));
+    /// assert!(bucket.check("client").permitted);
+    /// ```
+    pub fn with_clock<C2: Clock>(self, clock: C2) -> TokenBucket<K, C2> {
+        TokenBucket {
+            core: self.core.with_clock(clock),
+            refill_rate_per_second: self.refill_rate_per_second,
+        }
+    }
+
+    /// Caps the number of keys this bucket tracks at `max_keys`.
+    ///
+    /// The cap is hard: the map never holds more than `max_keys` keys, also
+    /// under concurrent inserts. A key that is already tracked is unaffected. A
+    /// new key that does not fit is handled according to `policy`: refused
+    /// ([`KeyLimitPolicy::Refuse`]) or served from one shared overflow bucket
+    /// ([`KeyLimitPolicy::SharedOverflow`]). While inserts race near the cap, a
+    /// new key may be turned away although a slot is about to become free; the
+    /// cap is never exceeded.
+    ///
+    /// Room is freed by [`reset`](Algorithm::reset), [`clear`](Algorithm::clear),
+    /// [`cleanup`](Algorithm::cleanup) and idle-TTL eviction. With an idle TTL, a
+    /// new key that meets a full map also triggers a bounded sweep (16 of the 256
+    /// shards, at most once per `idle_ttl / 256`) and is admitted if that freed a
+    /// slot. Without an idle TTL nothing expires, so a full map stays full until
+    /// keys are reset or cleared.
+    ///
+    /// `max_keys == 0` tracks no keys at all (every key is refused or shares the
+    /// overflow bucket); `usize::MAX` means no cap. Call this while constructing
+    /// the bucket: state tracked so far is discarded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use tokio_rate_limit::algorithm::{Algorithm, TokenBucket};
+    /// use tokio_rate_limit::{KeyAdmission, KeyLimitPolicy};
+    ///
+    /// let bucket = TokenBucket::new(5, 10).with_max_keys(2, KeyLimitPolicy::Refuse);
+    ///
+    /// assert!(bucket.check("a").permitted);
+    /// assert!(bucket.check("b").permitted);
+    /// let (decision, admission) = bucket.check_with_admission("c", 1);
+    /// assert!(!decision.permitted);
+    /// assert_eq!(admission, KeyAdmission::Refused);
+    /// assert_eq!(bucket.len(), 2);
+    ///
+    /// // Freeing a key makes room again.
+    /// bucket.reset("a");
+    /// assert!(bucket.check("c").permitted);
+    /// ```
+    pub fn with_max_keys(mut self, max_keys: usize, policy: KeyLimitPolicy) -> Self {
+        self.core = self.core.with_max_keys(max_keys, policy);
+        self
     }
 
     /// Returns the configured maximum burst capacity.
     #[inline]
     pub fn capacity(&self) -> u64 {
-        self.params.capacity
+        self.core.params.capacity
     }
 
     /// Returns the configured per-token replenish interval, or `None` if rate is 0.
     #[inline]
     pub fn emission_interval(&self) -> Option<Duration> {
-        if self.params.emission_interval_nanos == 0 {
+        if self.core.params.emission_interval_nanos == 0 {
             None
         } else {
-            Some(Duration::from_nanos(self.params.emission_interval_nanos))
+            Some(Duration::from_nanos(
+                self.core.params.emission_interval_nanos,
+            ))
         }
     }
 
+    /// Returns the key cap set with [`with_max_keys`](Self::with_max_keys), if any.
     #[inline]
-    fn now_nanos(&self) -> u64 {
-        duration_to_nanos_sat(self.reference_instant.elapsed())
+    pub fn max_keys(&self) -> Option<usize> {
+        self.core.max_keys()
     }
 
-    fn check_impl<Q>(&self, key: &Q, cost: u64) -> RateLimitDecision
-    where
-        K: Borrow<Q>,
-        Q: Hash + Ord + ToKey<K> + ?Sized,
-    {
-        if cost == 0 {
-            return zero_cost_decision(self.params.capacity);
-        }
+    /// Returns what happens to a new key once the key cap is reached.
+    #[inline]
+    pub fn key_limit_policy(&self) -> KeyLimitPolicy {
+        self.core.key_limit_policy()
+    }
 
-        let now = self.now_nanos();
-
-        if cost > self.params.capacity {
-            let existing_tat = self.shards.with_existing(key, |state| state.raw_tat());
-            return self.params.unfulfillable_decision(existing_tat, now);
-        }
-
-        let track_access = if let Some(ttl) = self.idle_ttl {
-            let ttl_nanos = duration_to_nanos_sat(ttl);
-            let emission = self.params.emission_interval_nanos;
-            self.shards.maybe_cleanup(CLEANUP_SAMPLE_MASK, |state| {
-                state.is_evictable(now, ttl_nanos, emission)
-            });
-            true
-        } else {
-            false
-        };
-
-        self.shards.with_or_insert(
-            key,
-            || AtomicTatState::new(now),
-            |state| state.try_consume(&self.params, now, cost, track_access),
-        )
+    /// Returns the time source this bucket reads.
+    #[inline]
+    pub fn clock(&self) -> &C {
+        self.core.clock()
     }
 }
 
-impl<K: RateLimitKey> fmt::Debug for TokenBucket<K> {
+impl<K: RateLimitKey, C: Clock> fmt::Debug for TokenBucket<K, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TokenBucket")
-            .field("capacity", &self.params.capacity)
+            .field("capacity", &self.core.params.capacity)
             .field("refill_rate_per_second", &self.refill_rate_per_second)
             .field(
                 "emission_interval_nanos",
-                &self.params.emission_interval_nanos,
+                &self.core.params.emission_interval_nanos,
             )
-            .field("idle_ttl", &self.idle_ttl)
-            .field("tracked_keys", &self.shards.len())
+            .field("idle_ttl", &self.core.idle_ttl)
+            .field("max_keys", &self.core.max_keys())
+            .field("tracked_keys", &self.core.len())
             .finish()
     }
 }
 
-impl<K: RateLimitKey> super::private::Sealed for TokenBucket<K> {}
+impl<K: RateLimitKey, C: Clock> super::private::Sealed for TokenBucket<K, C> {}
 
-impl<K: RateLimitKey> Algorithm for TokenBucket<K> {
+impl<K: RateLimitKey, C: Clock> Algorithm for TokenBucket<K, C> {
     type Key = K;
 
     #[inline]
@@ -255,7 +296,28 @@ impl<K: RateLimitKey> Algorithm for TokenBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + fmt::Debug + ToKey<Self::Key> + ?Sized,
     {
-        self.check_impl(key, cost)
+        self.core.check(key, cost).0
+    }
+
+    #[inline]
+    fn check_with_admission<Q>(&self, key: &Q, cost: u64) -> (RateLimitDecision, KeyAdmission)
+    where
+        Self::Key: Borrow<Q>,
+        Q: Hash + Ord + fmt::Debug + ToKey<Self::Key> + ?Sized,
+    {
+        self.core.check(key, cost)
+    }
+
+    fn refund<Q>(&self, key: &Q, tokens: u64) -> u64
+    where
+        Self::Key: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        self.core.refund(key, tokens)
+    }
+
+    fn refund_overflow(&self, tokens: u64) -> u64 {
+        self.core.refund_overflow(tokens)
     }
 
     fn peek<Q>(&self, key: &Q) -> RateLimitDecision
@@ -263,10 +325,7 @@ impl<K: RateLimitKey> Algorithm for TokenBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + ?Sized,
     {
-        let now = self.now_nanos();
-        self.shards
-            .with_existing(key, |state| state.peek(&self.params, now))
-            .unwrap_or_else(|| self.params.untouched_decision())
+        self.core.peek(key)
     }
 
     fn reset<Q>(&self, key: &Q) -> bool
@@ -274,26 +333,19 @@ impl<K: RateLimitKey> Algorithm for TokenBucket<K> {
         Self::Key: Borrow<Q>,
         Q: Hash + Ord + ?Sized,
     {
-        self.shards.remove(key)
+        self.core.reset(key)
     }
 
     fn clear(&self) {
-        self.shards.clear();
+        self.core.clear();
     }
 
     fn len(&self) -> usize {
-        self.shards.len()
+        self.core.len()
     }
 
     fn cleanup(&self) -> usize {
-        let Some(ttl) = self.idle_ttl else {
-            return 0;
-        };
-        let now = self.now_nanos();
-        let ttl_nanos = duration_to_nanos_sat(ttl);
-        let emission = self.params.emission_interval_nanos;
-        self.shards
-            .cleanup_all(|state| state.is_evictable(now, ttl_nanos, emission))
+        self.core.cleanup()
     }
 }
 

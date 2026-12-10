@@ -40,6 +40,7 @@ use crate::algorithm::internal::{
     ShardedMap, SCALE,
 };
 use crate::algorithm::{Algorithm, RateLimitKey, ToKey};
+use crate::clock::{Clock, TokioClock};
 use crate::limiter::RateLimitDecision;
 use std::borrow::Borrow;
 use std::fmt;
@@ -47,7 +48,6 @@ use std::hash::Hash;
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::time::Instant;
 
 /// Maximum burst capacity (`i64::MAX / (2 * SCALE)`).
 const MAX_BURST: u64 = (i64::MAX as u64) / (2 * SCALE);
@@ -105,16 +105,16 @@ fn remaining_of(available: i64) -> u64 {
 }
 
 /// A timestamp source that reads the clock at most once per request.
-struct LazyNow<'a> {
-    reference: &'a Instant,
+struct LazyNow<'a, C> {
+    clock: &'a C,
     cached: std::cell::Cell<Option<u64>>,
 }
 
-impl<'a> LazyNow<'a> {
+impl<'a, C: Clock> LazyNow<'a, C> {
     #[inline]
-    fn new(reference: &'a Instant) -> Self {
+    fn new(clock: &'a C) -> Self {
         Self {
-            reference,
+            clock,
             cached: std::cell::Cell::new(None),
         }
     }
@@ -124,7 +124,7 @@ impl<'a> LazyNow<'a> {
         match self.cached.get() {
             Some(now) => now,
             None => {
-                let now = duration_to_nanos_sat(self.reference.elapsed());
+                let now = duration_to_nanos_sat(self.clock.now());
                 self.cached.set(Some(now));
                 now
             }
@@ -257,11 +257,11 @@ impl AtomicProbabilisticState {
         }
     }
 
-    fn try_consume_probabilistic(
+    fn try_consume_probabilistic<C: Clock>(
         &self,
         capacity: u64,
         refill_rate_per_second: u64,
-        now: &LazyNow<'_>,
+        now: &LazyNow<'_, C>,
         cost: u64,
         sample_rate: u32,
         track_access: bool,
@@ -328,10 +328,13 @@ impl AtomicProbabilisticState {
 /// Only one request in `sample_rate` performs the shared-state read-modify-write;
 /// that request debits `sample_rate * cost` tokens on behalf of the group it
 /// stands in for.
-pub struct ProbabilisticTokenBucket<K: RateLimitKey = String> {
+///
+/// Time is read through a [`Clock`] (`C`, [`TokioClock`] by default); swap it
+/// with [`ProbabilisticTokenBucket::with_clock`].
+pub struct ProbabilisticTokenBucket<K: RateLimitKey = String, C: Clock = TokioClock> {
     capacity: u64,
     refill_rate_per_second: u64,
-    reference_instant: Instant,
+    clock: C,
     idle_ttl: Option<Duration>,
     shards: ShardedMap<K, AtomicProbabilisticState>,
     sample_rate: u32,
@@ -388,7 +391,7 @@ impl<K: RateLimitKey> ProbabilisticTokenBucket<K> {
         Self {
             capacity: safe_capacity,
             refill_rate_per_second: safe_rate,
-            reference_instant: Instant::now(),
+            clock: TokioClock::new(),
             idle_ttl: None,
             shards: ShardedMap::new(),
             sample_rate,
@@ -410,6 +413,47 @@ impl<K: RateLimitKey> ProbabilisticTokenBucket<K> {
         let mut bucket = Self::new_with_key(capacity, refill_rate_per_second, sample_rate);
         bucket.idle_ttl = Some(idle_ttl);
         bucket
+    }
+}
+
+impl<K: RateLimitKey, C: Clock> ProbabilisticTokenBucket<K, C> {
+    /// Replaces the time source, returning a bucket that reads `clock`.
+    ///
+    /// Call this while constructing the bucket: state tracked so far is timed
+    /// against the previous clock and is discarded.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    /// use tokio_rate_limit::algorithm::{Algorithm, ProbabilisticTokenBucket};
+    /// use tokio_rate_limit::clock::ManualClock;
+    ///
+    /// let clock = ManualClock::new();
+    /// // `sample_rate = 1` is deterministic.
+    /// let bucket = ProbabilisticTokenBucket::new(1, 10, 1).with_clock(clock.clone());
+    ///
+    /// assert!(bucket.check("client").permitted);
+    /// assert!(!bucket.check("client").permitted);
+    /// clock.advance(Duration::from_millis(100));
+    /// assert!(bucket.check("client").permitted);
+    /// ```
+    pub fn with_clock<C2: Clock>(self, clock: C2) -> ProbabilisticTokenBucket<K, C2> {
+        ProbabilisticTokenBucket {
+            capacity: self.capacity,
+            refill_rate_per_second: self.refill_rate_per_second,
+            clock,
+            idle_ttl: self.idle_ttl,
+            shards: ShardedMap::new(),
+            sample_rate: self.sample_rate,
+            _key: PhantomData,
+        }
+    }
+
+    /// Returns the time source this bucket reads.
+    #[inline]
+    pub fn clock(&self) -> &C {
+        &self.clock
     }
 
     /// Get the configured sampling rate.
@@ -444,7 +488,7 @@ impl<K: RateLimitKey> ProbabilisticTokenBucket<K> {
             };
         }
 
-        let now = LazyNow::new(&self.reference_instant);
+        let now = LazyNow::new(&self.clock);
         let track_access = self.idle_ttl.is_some();
 
         if let Some(ttl) = self.idle_ttl {
@@ -488,7 +532,7 @@ impl<K: RateLimitKey> ProbabilisticTokenBucket<K> {
         K: Borrow<Q>,
         Q: Hash + Ord + ?Sized,
     {
-        let now_nanos = duration_to_nanos_sat(self.reference_instant.elapsed());
+        let now_nanos = duration_to_nanos_sat(self.clock.now());
         let capacity_scaled = scaled(self.capacity);
         let rate_scaled = self.refill_rate_per_second.saturating_mul(SCALE);
         match self.shards.with_existing(key, |state| {
@@ -512,7 +556,7 @@ impl<K: RateLimitKey> ProbabilisticTokenBucket<K> {
     }
 }
 
-impl<K: RateLimitKey> fmt::Debug for ProbabilisticTokenBucket<K> {
+impl<K: RateLimitKey, C: Clock> fmt::Debug for ProbabilisticTokenBucket<K, C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProbabilisticTokenBucket")
             .field("capacity", &self.capacity)
@@ -524,9 +568,9 @@ impl<K: RateLimitKey> fmt::Debug for ProbabilisticTokenBucket<K> {
     }
 }
 
-impl<K: RateLimitKey> super::private::Sealed for ProbabilisticTokenBucket<K> {}
+impl<K: RateLimitKey, C: Clock> super::private::Sealed for ProbabilisticTokenBucket<K, C> {}
 
-impl<K: RateLimitKey> Algorithm for ProbabilisticTokenBucket<K> {
+impl<K: RateLimitKey, C: Clock> Algorithm for ProbabilisticTokenBucket<K, C> {
     type Key = K;
 
     #[inline]
@@ -544,6 +588,38 @@ impl<K: RateLimitKey> Algorithm for ProbabilisticTokenBucket<K> {
         Q: Hash + Ord + ?Sized,
     {
         self.peek_impl(key)
+    }
+
+    /// Adds up to `tokens` tokens to the bucket of `key`, capped at capacity.
+    ///
+    /// With `sample_rate > 1` a permitted check debits either nothing or a lump
+    /// that stands in for several requests, so this is as approximate as the
+    /// algorithm itself; with `sample_rate == 1` it restores exactly what a
+    /// permitted check took.
+    fn refund<Q>(&self, key: &Q, tokens: u64) -> u64
+    where
+        Self::Key: Borrow<Q>,
+        Q: Hash + Ord + ?Sized,
+    {
+        if tokens == 0 {
+            return 0;
+        }
+        let now_nanos = duration_to_nanos_sat(self.clock.now());
+        let capacity_scaled = scaled(self.capacity);
+        let rate_scaled = self.refill_rate_per_second.saturating_mul(SCALE);
+        let wanted = scaled(tokens);
+        self.shards
+            .with_existing(key, |state| {
+                state.apply_refill(capacity_scaled, rate_scaled, now_nanos);
+                let mut accepted = 0i64;
+                let _ = state.cas_tokens(|current| {
+                    accepted = wanted.min(capacity_scaled.saturating_sub(current)).max(0);
+                    (accepted > 0).then(|| current + accepted)
+                });
+                // A token that only partly fitted counts as accepted.
+                (accepted as u64).div_ceil(SCALE)
+            })
+            .unwrap_or(0)
     }
 
     fn reset<Q>(&self, key: &Q) -> bool
@@ -566,7 +642,7 @@ impl<K: RateLimitKey> Algorithm for ProbabilisticTokenBucket<K> {
         let Some(ttl) = self.idle_ttl else {
             return 0;
         };
-        let now_nanos = duration_to_nanos_sat(self.reference_instant.elapsed());
+        let now_nanos = duration_to_nanos_sat(self.clock.now());
         let ttl_nanos = duration_to_nanos_sat(ttl);
         let capacity_scaled = scaled(self.capacity);
         let rate_scaled = self.refill_rate_per_second.saturating_mul(SCALE);
@@ -580,7 +656,9 @@ impl<K: RateLimitKey> Algorithm for ProbabilisticTokenBucket<K> {
 mod tests {
     use super::*;
 
-    #[tokio::test]
+    // Time is paused: with a real clock the bucket refills while the test runs,
+    // and a stalled CI runner then sees a permit where a denial is asserted.
+    #[tokio::test(start_paused = true)]
     async fn test_basic_functionality() {
         let bucket = ProbabilisticTokenBucket::new(10, 100, 1);
 
@@ -593,7 +671,7 @@ mod tests {
         assert!(!decision.permitted);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_multiple_keys() {
         let bucket = ProbabilisticTokenBucket::new(2, 10, 1);
 
@@ -633,7 +711,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_cost_based() {
         let bucket = ProbabilisticTokenBucket::new(100, 100, 1);
 
